@@ -81,7 +81,10 @@ type akeylessBase struct {
 
 // Akeyless represents a client for the Akeyless Vault service.
 type Akeyless struct {
-	Client akeylessVaultInterface
+	Client    akeylessVaultInterface
+	storeKind string
+	namespace string
+	provider  *esv1.AkeylessProvider
 }
 
 type akeylessVaultInterface interface {
@@ -213,7 +216,7 @@ func newClient(ctx context.Context, store esv1.GenericStore, kube client.Client,
 		store:     store,
 		namespace: namespace,
 		corev1:    corev1,
-		storeKind: store.GetObjectKind().GroupVersionKind().Kind,
+		storeKind: store.GetKind(),
 	}
 
 	spec, err := GetAKeylessProvider(store)
@@ -246,7 +249,12 @@ func newClient(ctx context.Context, store esv1.GenericStore, kube client.Client,
 	akl.akeylessGwAPIURL = akeylessGwAPIURL
 	akl.ignoreCache = ignoreCacheEnabled(spec)
 	akl.RestAPI = RestAPIClient
-	return &Akeyless{Client: akl}, nil
+	return &Akeyless{
+		Client:    akl,
+		storeKind: akl.storeKind,
+		namespace: akl.namespace,
+		provider:  spec,
+	}, nil
 }
 
 func (a *Akeyless) contextWithToken(ctx context.Context) (context.Context, error) {
@@ -266,7 +274,14 @@ func (a *Akeyless) Close(_ context.Context) error {
 }
 
 // Validate validates Akeyless credentials via the same HTTP auth path used for sync.
+// When using a ClusterSecretStore with referent auth (refs without .namespace), the
+// namespace is not known yet during store controller validation, so we cannot mint
+// tokens or authenticate and return ValidationResultUnknown instead.
 func (a *Akeyless) Validate() (esv1.ValidationResult, error) {
+	if a.storeKind == esv1.ClusterSecretStoreKind && a.namespace == "" && isReferentSpec(a.provider) {
+		return esv1.ValidationResultUnknown, nil
+	}
+
 	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 	defer cancel()
 
@@ -275,6 +290,44 @@ func (a *Akeyless) Validate() (esv1.ValidationResult, error) {
 	}
 
 	return esv1.ValidationResultReady, nil
+}
+
+// isReferentSpec reports whether a credential selector that authentication
+// actually consumes omits Namespace and therefore resolves against the
+// ExternalSecret namespace at sync time. Unused selectors are ignored so they
+// cannot force ValidationResultUnknown and hide a live auth check.
+func isReferentSpec(prov *esv1.AkeylessProvider) bool {
+	if prov == nil || prov.Auth == nil {
+		return false
+	}
+	auth := prov.Auth
+	if auth.KubernetesAuth != nil {
+		// getK8SServiceAccountJWT prefers ServiceAccountRef over SecretRef.
+		if auth.KubernetesAuth.ServiceAccountRef != nil {
+			return auth.KubernetesAuth.ServiceAccountRef.Namespace == nil
+		}
+		if auth.KubernetesAuth.SecretRef != nil {
+			return auth.KubernetesAuth.SecretRef.Namespace == nil
+		}
+		// Neither set: controller pod token — not referent.
+		return false
+	}
+	if auth.SecretRef.AccessID.Name != "" && auth.SecretRef.AccessID.Namespace == nil {
+		return true
+	}
+	if auth.SecretRef.AccessType.Name != "" && auth.SecretRef.AccessType.Namespace == nil {
+		return true
+	}
+	if auth.SecretRef.AccessTypeParam.Name != "" && auth.SecretRef.AccessTypeParam.Namespace == nil {
+		return true
+	}
+	// Top-level ServiceAccountRef is only consumed for azure_ad (after AccessType
+	// is resolved from the secret). Until then treat a missing namespace as referent
+	// so Validate does not mint tokens with an empty namespace for that path.
+	if auth.ServiceAccountRef != nil && auth.ServiceAccountRef.Namespace == nil {
+		return true
+	}
+	return false
 }
 
 // GetSecret retrieves a secret with the secret name defined in ref.Name.

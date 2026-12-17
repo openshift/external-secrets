@@ -1146,6 +1146,29 @@ func TestValidate(t *testing.T) {
 			wantErr:    true,
 			wantResult: esv1.ValidationResultError,
 		},
+		{
+			name: "ready when only sign-out fails",
+			serverHandler: func(w http.ResponseWriter, r *http.Request) {
+				switch r.URL.Path {
+				case authConnectTokenPath:
+					_, err := w.Write([]byte(`{"access_token": "fake_token", "expires_in": 600, "token_type": "Bearer"}`))
+					if err != nil {
+						t.Error(err)
+					}
+				case authSignAppInPath:
+					_, err := w.Write([]byte(`{"UserId":1, "EmailAddress":"test@beyondtrust.com"}`))
+					if err != nil {
+						t.Error(err)
+					}
+				case "/Auth/Signout":
+					http.Error(w, "sign-out unavailable", http.StatusServiceUnavailable)
+				default:
+					http.Error(w, "not found", http.StatusNotFound)
+				}
+			},
+			wantErr:    false,
+			wantResult: esv1.ValidationResultReady,
+		},
 	}
 
 	for _, tt := range tests {

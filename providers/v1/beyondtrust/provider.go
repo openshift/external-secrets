@@ -203,8 +203,21 @@ func (p *Provider) Validate() (esv1.ValidationResult, error) {
 	if err != nil {
 		return esv1.ValidationResultError, fmt.Errorf("error getting authentication: %w", err)
 	}
+
+	// SignOut is cleanup only; auth above already proved the credentials.
+	// Give it a fresh short budget so a near-exhausted auth deadline cannot
+	// flip a valid store to ValidationResultError, and never treat cleanup
+	// failure as invalid credentials.
+	signOutTimeout := 5 * time.Second
+	signOutCtx, signOutCancel := context.WithTimeout(context.Background(), signOutTimeout)
+	defer signOutCancel()
+	authenticate.HttpClient.Context = signOutCtx
+	authenticate.ExponentialBackOff = backoff.NewExponentialBackOff(
+		backoff.WithInitialInterval(time.Second),
+		backoff.WithMaxElapsedTime(signOutTimeout),
+	)
 	if err := authenticate.SignOut(); err != nil {
-		return esv1.ValidationResultError, fmt.Errorf("error signing out after validation: %w", err)
+		ESOLogger.Error(err, "sign-out after validation failed; credentials are still valid")
 	}
 	return esv1.ValidationResultReady, nil
 }
