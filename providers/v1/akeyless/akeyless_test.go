@@ -742,3 +742,103 @@ func TestDescribeItemSuccess(t *testing.T) {
 	require.Equal(t, "/some/item", item.GetItemName())
 	require.Equal(t, "STATIC_SECRET", item.GetItemType())
 }
+
+func TestValidateReferentClusterSecretStore(t *testing.T) {
+	t.Parallel()
+
+	client := &Akeyless{
+		storeKind: esv1.ClusterSecretStoreKind,
+		namespace: "",
+		provider: &esv1.AkeylessProvider{
+			Auth: &esv1.AkeylessAuth{
+				KubernetesAuth: &esv1.AkeylessKubernetesAuth{
+					AccessID:    "access-id",
+					K8sConfName: "k8s-conf",
+					ServiceAccountRef: &esmeta.ServiceAccountSelector{
+						Name: "default",
+					},
+				},
+			},
+		},
+		Client: &fakeakeyless.AkeylessMockClient{},
+	}
+
+	result, err := client.Validate()
+	require.NoError(t, err)
+	require.Equal(t, esv1.ValidationResultUnknown, result)
+}
+
+func TestIsReferentSpec(t *testing.T) {
+	t.Parallel()
+
+	ns := "explicit-ns"
+	for _, tt := range []struct {
+		name string
+		prov *esv1.AkeylessProvider
+		want bool
+	}{
+		{name: "nil provider"},
+		{
+			name: "k8s auth serviceAccountRef without namespace",
+			prov: &esv1.AkeylessProvider{Auth: &esv1.AkeylessAuth{
+				KubernetesAuth: &esv1.AkeylessKubernetesAuth{
+					ServiceAccountRef: &esmeta.ServiceAccountSelector{Name: "default"},
+				},
+			}},
+			want: true,
+		},
+		{
+			name: "k8s auth serviceAccountRef with namespace",
+			prov: &esv1.AkeylessProvider{Auth: &esv1.AkeylessAuth{
+				KubernetesAuth: &esv1.AkeylessKubernetesAuth{
+					ServiceAccountRef: &esmeta.ServiceAccountSelector{Name: "default", Namespace: &ns},
+				},
+			}},
+		},
+		{
+			// SA takes precedence; unused SecretRef without namespace must not force referent.
+			name: "k8s auth namespaced SA ignores unnamespaced SecretRef",
+			prov: &esv1.AkeylessProvider{Auth: &esv1.AkeylessAuth{
+				KubernetesAuth: &esv1.AkeylessKubernetesAuth{
+					ServiceAccountRef: &esmeta.ServiceAccountSelector{Name: "default", Namespace: &ns},
+					SecretRef:         &esmeta.SecretKeySelector{Name: "token-secret", Key: "token"},
+				},
+			}},
+		},
+		{
+			// Top-level SA is ignored when kubernetesAuth is set.
+			name: "k8s auth namespaced SA ignores unnamespaced top-level ServiceAccountRef",
+			prov: &esv1.AkeylessProvider{Auth: &esv1.AkeylessAuth{
+				KubernetesAuth: &esv1.AkeylessKubernetesAuth{
+					ServiceAccountRef: &esmeta.ServiceAccountSelector{Name: "default", Namespace: &ns},
+				},
+				ServiceAccountRef: &esmeta.ServiceAccountSelector{Name: "azure-sa"},
+			}},
+		},
+		{
+			name: "secretRef accessID without namespace",
+			prov: &esv1.AkeylessProvider{Auth: &esv1.AkeylessAuth{
+				SecretRef: esv1.AkeylessAuthSecretRef{
+					AccessID: esmeta.SecretKeySelector{Name: "creds", Key: "id"},
+				},
+			}},
+			want: true,
+		},
+		{
+			name: "pinned secretRef with unnamespaced top-level SA is referent for azure_ad",
+			prov: &esv1.AkeylessProvider{Auth: &esv1.AkeylessAuth{
+				SecretRef: esv1.AkeylessAuthSecretRef{
+					AccessID:   esmeta.SecretKeySelector{Name: "creds", Key: "id", Namespace: &ns},
+					AccessType: esmeta.SecretKeySelector{Name: "creds", Key: "type", Namespace: &ns},
+				},
+				ServiceAccountRef: &esmeta.ServiceAccountSelector{Name: "azure-sa"},
+			}},
+			want: true,
+		},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			require.Equal(t, tt.want, isReferentSpec(tt.prov))
+		})
+	}
+}
